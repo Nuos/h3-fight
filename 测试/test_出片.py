@@ -1,7 +1,7 @@
 # 出片连接的测试：本机起一个假的 ComfyUI，把“被拒绝 / 回音丢了 / 连不上 / 任务丢了 / 跑完没片 / 等太久”都演一遍。
 # 不需要显卡，也不需要真的 ComfyUI。ssh 模式用假的 ssh、scp 命令在本机演（Windows 或没有 curl 时跳过）。
 # 用法：python3 -m unittest discover -s 测试 -v
-import collections, json, os, shutil, socket, stat, subprocess, sys, tempfile, threading, unittest, uuid, warnings
+import collections, hashlib, json, os, re, shutil, socket, stat, subprocess, sys, tempfile, threading, unittest, uuid, warnings
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 from urllib.parse import urlparse, parse_qs
@@ -57,7 +57,9 @@ class 假Comfy:
             def do_POST(self):
                 体 = self.rfile.read(int(self.headers.get('Content-Length', 0))); 假.次数[self.path] += 1
                 if self.path == '/upload/image':
-                    假.上传.append(体); return self.回(200, {'name': 'hero.png', 'subfolder': '', 'type': 'input'})
+                    m = re.search(rb'filename="([^"]+)"', 体)
+                    名 = m.group(1).decode('utf-8', 'replace') if m else 'hero.png'
+                    假.上传.append(体); return self.回(200, {'name': 名, 'subfolder': '', 'type': 'input'})
                 if self.path != '/prompt': return self.回(404, {'error': 'not found'})
                 if 假.拒绝: return self.回(*假.拒绝)
                 if 假.丢请求 > 0: 假.丢请求 -= 1; return     # 什么都不回，连接直接断
@@ -192,16 +194,20 @@ class 用例:
         self.assertEqual(len(self.睡过), 2)
 
     def test_上传(self):
-        图 = os.path.join(self.临, 'hero.png'); open(图, 'wb').write(b'\x89PNG fake')
-        self.assertEqual(self.连.上传(图), 'hero.png')
-        self.查上传(b'\x89PNG fake')
+        图 = os.path.join(self.临, 'hero.png'); 内容 = b'\x89PNG fake'; open(图, 'wb').write(内容)
+        预期 = hashlib.md5(内容).hexdigest()[:8] + '_hero.png'
+        self.assertEqual(self.连.上传(图), 预期)
+        self.查上传(预期, 内容)
+        # 同名不同内容的图会得到不同的上传文件名，并行排队不会互盖
+        图2 = os.path.join(self.临, 'sub', 'hero.png'); os.makedirs(os.path.dirname(图2), exist_ok=True); open(图2, 'wb').write(b'\x89PNG other')
+        self.assertNotEqual(self.连.上传(图2), 预期)
 
 
 class 本机(用例, unittest.TestCase):
     def 配置(self, 地址): return {'mode': 'local', 'comfy_url': 地址}
     def 放远程文件(self, x): pass   # local 模式走 /view
-    def 查上传(self, 内容):
-        self.assertEqual(len(self.假.上传), 1); self.assertIn(内容, self.假.上传[0]); self.assertIn(b'filename="hero.png"', self.假.上传[0])
+    def 查上传(self, 名, 内容):
+        self.assertEqual(len(self.假.上传), 1); self.assertIn(内容, self.假.上传[0]); self.assertIn(f'filename="{名}"'.encode(), self.假.上传[0])
 
 
 假ssh = '''#!/bin/sh
@@ -248,8 +254,8 @@ class 经ssh(用例, unittest.TestCase):
         目 = os.path.join(self.远, 'output', x['subfolder']); os.makedirs(目, exist_ok=True)
         open(os.path.join(目, x['filename']), 'wb').write(self.假.片)
 
-    def 查上传(self, 内容):
-        self.assertEqual(open(os.path.join(self.远, 'input', 'hero.png'), 'rb').read(), 内容)
+    def 查上传(self, 名, 内容):
+        self.assertEqual(open(os.path.join(self.远, 'input', 名), 'rb').read(), 内容)
         self.assertEqual(self.假.上传, [], 'ssh 模式用 scp 传图，不走 /upload/image')
 
     def test_ssh断了有上限(self):
@@ -288,14 +294,15 @@ class 整条命令(unittest.TestCase):
         json.dump({'mode': 'ssh', 'comfy_url': self.假.地址, 'ssh_host': 'fakehost', 'remote_comfy_dir': 远}, open(os.path.join(self.临, 'config.json'), 'w'))
         os.makedirs(os.path.join(远, 'output', 'h3_fight')); open(os.path.join(远, 'output', 'h3_fight', 't5_00001_.mp4'), 'wb').write(self.假.片)
         首帧 = os.path.join(self.临, '上一段最后一帧.png'); open(首帧, 'wb').write(b'\x89PNG fake')
+        预期名 = hashlib.md5(b'\x89PNG fake').hexdigest()[:8] + '_上一段最后一帧.png'
         self.假.立即完成 = True
         r = self.跑('--名字', 't5', '--首帧', 首帧, 环境=环境)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(open(os.path.join(self.出, 't5.mp4'), 'rb').read(), self.假.片)
-        self.assertEqual(open(os.path.join(远, 'input', '上一段最后一帧.png'), 'rb').read(), b'\x89PNG fake')
+        self.assertEqual(open(os.path.join(远, 'input', 预期名), 'rb').read(), b'\x89PNG fake')
         self.assertEqual(len(self.假.提交), 1)
         流 = self.假.提交[0]['prompt']; 引导 = [v for v in 流.values() if v['class_type'] == 'MiniMaxH3AddGuide']
-        self.assertEqual(len(引导), 1); self.assertEqual(流[引导[0]['inputs']['image'][0]]['inputs']['image'], '上一段最后一帧.png')
+        self.assertEqual(len(引导), 1); self.assertEqual(流[引导[0]['inputs']['image'][0]]['inputs']['image'], 预期名)
 
     def test_提交到下载(self):
         self.假.立即完成 = True
