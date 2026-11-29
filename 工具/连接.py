@@ -4,7 +4,7 @@
 #   ComfyUI 回了 4xx / 5xx（工作流校验失败、缺模型等）：不重试，把它说的原因原样打出来；
 #   提交后没等到回音：先按令牌查队列和历史，确认没提交成功才重提，同一段不会出两遍。
 # 等出片也有尽头：任务跑完没有 mp4、任务从队列里消失（ComfyUI 重启过）、超过 最多等 分钟，都会停下来说明原因。
-import http.client, json, os, shlex, subprocess, time, urllib.error, urllib.parse, urllib.request, uuid
+import hashlib, http.client, json, os, shlex, subprocess, time, urllib.error, urllib.parse, urllib.request, uuid
 
 
 class 连不上(Exception):
@@ -62,7 +62,7 @@ class Comfy:
         if data is not None: cmd += ['--data-binary', '@-']
         cmd.append(self.地址 + path)
         try:
-            r = subprocess.run(['ssh', '-o', 'ConnectTimeout=20', self.主机, ' '.join(shlex.quote(x) for x in cmd)], capture_output=True,
+            r = subprocess.run(['ssh', '-o', 'ConnectTimeout=20', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', self.主机, ' '.join(shlex.quote(x) for x in cmd)], capture_output=True,
                                **({'input': data} if data is not None else {'stdin': subprocess.DEVNULL}))
         except FileNotFoundError:
             raise 出错('这台机器没有 ssh 命令（mode=ssh 要用）') from None
@@ -86,7 +86,7 @@ class Comfy:
 
     def _scp(self, 从, 到):
         for i in range(self.重试):
-            try: r = subprocess.run(['scp', '-q', '-o', 'ConnectTimeout=20', 从, 到], capture_output=True, stdin=subprocess.DEVNULL)
+            try: r = subprocess.run(['scp', '-q', '-o', 'ConnectTimeout=20', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', 从, 到], capture_output=True, stdin=subprocess.DEVNULL)
             except FileNotFoundError: raise 出错('这台机器没有 scp 命令（mode=ssh 要用）') from None
             if r.returncode == 0: return
             最后 = r.stderr.decode('utf-8', 'replace').strip() or f'退出码 {r.returncode}'
@@ -97,10 +97,11 @@ class Comfy:
 
     # ---------- 出片的几步 ----------
     def 上传(self, 本地):
-        """把图传到 ComfyUI 的 input 目录，返回 ComfyUI 里的文件名。"""
-        名 = os.path.basename(本地)
+        """把图传到 ComfyUI 的 input 目录，返回 ComfyUI 里的文件名。
+        文件名前加内容前 8 位 md5：几个项目都叫 skier.png、scene.png 时，同时排队不会互相覆盖。"""
+        名 = hashlib.md5(open(本地, 'rb').read()).hexdigest()[:8] + '_' + os.path.basename(本地)
         if self.模式 == 'ssh':
-            self._scp(本地, f'{self.主机}:{self.远}/input/'); return 名
+            self._scp(本地, f'{self.主机}:{self.远}/input/{名}'); return 名
         边界 = uuid.uuid4().hex; 文件名 = 名.replace('"', '%22')
         体 = (f'--{边界}\r\nContent-Disposition: form-data; name="image"; filename="{文件名}"\r\nContent-Type: image/png\r\n\r\n').encode() \
             + open(本地, 'rb').read() + f'\r\n--{边界}\r\nContent-Disposition: form-data; name="overwrite"\r\n\r\ntrue\r\n--{边界}--\r\n'.encode()
